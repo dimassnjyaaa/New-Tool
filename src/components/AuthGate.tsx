@@ -41,7 +41,7 @@ export const SignInScreen: React.FC<SignInScreenProps> = ({
 
   return (
     <div className="min-h-screen flex flex-col bg-[#F7F8FA] dark:bg-[#090A0F] text-zinc-950 dark:text-zinc-100">
-      <header className="w-full border-b border-zinc-200/70 dark:border-white/[0.07] bg-white/80 dark:bg-[#090A0F]/80 backdrop-blur-xl">
+      <header className="w-full pt-safe px-safe border-b border-zinc-200/70 dark:border-white/[0.07] bg-white/85 dark:bg-[#090A0F]/85 backdrop-blur-xl">
         <div className="mx-auto flex h-14 max-w-6xl items-center justify-between gap-8 px-4 sm:px-6">
           <span className="text-[17px] font-bold tracking-[-0.03em] text-zinc-950 dark:text-zinc-50 whitespace-nowrap shrink-0">
             ShiftDesk

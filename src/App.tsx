@@ -384,8 +384,8 @@ function ShiftDeskApp() {
 
   return (
     <div className="min-h-screen flex flex-col bg-[#F7F8FA] dark:bg-[#090A0F] text-zinc-950 dark:text-zinc-100">
-      {/* Top Navigation Bar (Strict 3-Zone Contract / Sleek 52px Mobile Header) */}
-      <header className="no-print sticky top-0 z-30 border-b border-zinc-200/70 dark:border-white/[0.07] bg-white/80 dark:bg-[#090A0F]/80 backdrop-blur-xl">
+      {/* Top Navigation Bar (Strict 3-Zone Contract / Sleek 52px Mobile Header + iOS Safe Area) */}
+      <header className="no-print sticky top-0 z-30 pt-safe px-safe border-b border-zinc-200/70 dark:border-white/[0.07] bg-white/85 dark:bg-[#090A0F]/85 backdrop-blur-xl">
         <div className="mx-auto flex h-13 md:h-15 max-w-6xl items-center justify-between gap-4 md:gap-8 px-4 sm:px-6">
           {/* Zone 1: Single-line Brand Wordmark */}
           <button
@@ -608,7 +608,7 @@ function ShiftDeskApp() {
       {toast && (
         <div
           role="status"
-          className={`no-print fixed top-16 right-4 z-50 flex max-w-sm items-center gap-2.5 rounded-xl border px-4 py-3 text-xs font-medium shadow-lg backdrop-blur-md ${
+          className={`no-print fixed top-safe-16 right-4 z-50 flex max-w-sm items-center gap-2.5 rounded-xl border px-4 py-3 text-xs font-medium shadow-lg backdrop-blur-md ${
             toast.tone === 'error'
               ? 'border-rose-200/80 dark:border-rose-500/25 bg-white/95 dark:bg-[#191217]/95 text-rose-800 dark:text-rose-200'
               : 'border-zinc-200/80 dark:border-white/[0.1] bg-zinc-950/95 dark:bg-white/95 text-white dark:text-zinc-950'
