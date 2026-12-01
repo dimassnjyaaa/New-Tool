@@ -198,6 +198,11 @@
         "weekendFairnessThreshold": {
           "type": "integer"
         },
+        "announcement": {
+          "type": "string",
+          "maxLength": 240,
+          "description": "Optional pinned WFM operational notice displayed across workspaces."
+        },
         "updatedAt": {
           "type": "string",
           "format": "date-time"
@@ -258,6 +263,18 @@
         "role": {
           "type": "string",
           "enum": ["agent", "tl", "admin"]
+        },
+        "shift": {
+          "type": "string",
+          "enum": ["AM", "Mid", "Night"]
+        },
+        "alBalance": {
+          "type": "integer",
+          "description": "Annual Leave yearly entitlement in days (0-365)."
+        },
+        "slBalance": {
+          "type": "integer",
+          "description": "Sick Leave yearly entitlement in days (0-365)."
         },
         "claimedUid": {
           "type": "string",
@@ -413,6 +430,10 @@
           "maxLength": 128,
           "pattern": "^[a-zA-Z0-9_\\-]*$"
         },
+        "shift": {
+          "type": "string",
+          "enum": ["AM", "Mid", "Night"]
+        },
         "date": {
           "type": "string",
           "minLength": 10,
@@ -429,6 +450,20 @@
         "swapPartnerName": {
           "type": "string",
           "maxLength": 100
+        },
+        "swapPartnerAgentId": {
+          "type": "string",
+          "maxLength": 32,
+          "pattern": "^[a-zA-Z0-9_\\-]*$"
+        },
+        "swapPartnerUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]*$"
+        },
+        "swapPartnerStatus": {
+          "type": "string",
+          "enum": ["N/A", "Pending", "Accepted", "Declined"]
         },
         "reason": {
           "type": "string",
@@ -453,6 +488,10 @@
         "wfmReviewedBy": {
           "type": "string",
           "maxLength": 100
+        },
+        "auditLog": {
+          "type": "array",
+          "description": "Bounded decision history entries (max 20)."
         },
         "createdAt": {
           "type": "string",
@@ -485,6 +524,104 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "WaitlistEntry": {
+      "title": "WaitlistEntry",
+      "description": "Timestamped waitlist entry for full dates keyed by {agentId}_{YYYY-MM-DD}.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "agentId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "agentName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "lobId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "lobName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "teamLeader": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "teamLeaderUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]*$"
+        },
+        "shift": {
+          "type": "string",
+          "enum": ["AM", "Mid", "Night"]
+        },
+        "date": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 10,
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+        },
+        "code": {
+          "type": "string",
+          "enum": ["REQ OFF", "AL", "SL", "EL"]
+        },
+        "reason": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "status": {
+          "type": "string",
+          "enum": ["Waiting", "Promoted", "Cancelled"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "ownerUid",
+        "agentId",
+        "agentName",
+        "lobId",
+        "lobName",
+        "teamLeader",
+        "teamLeaderUid",
+        "shift",
+        "date",
+        "code",
+        "reason",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -506,11 +643,11 @@
     },
     "/settings/{settingId}": {
       "schema": { "$ref": "#/entities/WfmSettings" },
-      "description": "Global WFM scheduling cutoff, request limit, and fairness settings."
+      "description": "Global WFM scheduling cutoff, request limit, announcement, and fairness settings."
     },
     "/agents/{agentId}": {
       "schema": { "$ref": "#/entities/AgentProfile" },
-      "description": "Active live-chat agent and team leader directory (bulk importable)."
+      "description": "Active live-chat agent and team leader directory with shifts and leave balances."
     },
     "/dailyQuotas/{quotaKey}": {
       "schema": { "$ref": "#/entities/DailyQuota" },
@@ -522,7 +659,11 @@
     },
     "/requests/{requestId}": {
       "schema": { "$ref": "#/entities/ScheduleRequest" },
-      "description": "Agent day-off, leave, and shift swap requests with two-stage approval status."
+      "description": "Agent day-off, leave, and shift swap requests with two-stage approval status and audit trail."
+    },
+    "/waitlist/{entryId}": {
+      "schema": { "$ref": "#/entities/WaitlistEntry" },
+      "description": "Timestamped waitlist queue entries for full dates keyed by {agentId}_{YYYY-MM-DD}."
     }
   }
 }

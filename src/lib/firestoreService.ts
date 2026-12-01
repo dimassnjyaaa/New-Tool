@@ -12,14 +12,18 @@ import {
 } from 'firebase/firestore';
 import {
   type AgentProfile,
+  type AuditLogEntry,
   BOOTSTRAP_ADMIN_EMAIL,
   type BulkAgentRow,
   type LobConfig,
   type RequestCode,
   type ScheduleRequest,
+  type ShiftWindow,
+  type SwapPartnerStatus,
   type UserAccount,
   type UserRole,
   VALIDATION_LIMITS,
+  type WaitlistEntry,
   type WfmSettings,
 } from '../types/wfm';
 import { db, handleFirestoreError, OperationType } from './firebase';
@@ -28,6 +32,7 @@ import {
   calculateDailyCap,
   getTodayISO,
   isWeekendDate,
+  normalizeShiftWindow,
   sanitizeAgentId,
   sanitizeText,
   slugifyId,
@@ -40,8 +45,32 @@ export const DEFAULT_WFM_SETTINGS: Omit<WfmSettings, 'updatedAt'> = {
   maxReqOffPerMonth: 8,
   weekendFairnessWindowDays: 45,
   weekendFairnessThreshold: 2,
+  announcement: '',
   updatedBy: 'system',
 };
+
+function makeAuditEntry(
+  action: string,
+  actorName: string,
+  actorRole: string,
+  note = ''
+): AuditLogEntry {
+  return {
+    action: sanitizeText(action, 60) || 'Updated',
+    actorName: sanitizeText(actorName, VALIDATION_LIMITS.NAME_MAX) || 'System',
+    actorRole: sanitizeText(actorRole, 30) || 'User',
+    note: sanitizeText(note, VALIDATION_LIMITS.NOTE_MAX),
+    at: new Date().toISOString(),
+  };
+}
+
+function appendAuditLog(
+  existingLog: AuditLogEntry[] | undefined,
+  entry: AuditLogEntry
+): AuditLogEntry[] {
+  const prev = Array.isArray(existingLog) ? existingLog : [];
+  return [...prev, entry].slice(-VALIDATION_LIMITS.AUDIT_LOG_MAX);
+}
 
 export const STARTER_LOBS: Array<Omit<LobConfig, 'updatedAt'>> = [
   {
@@ -183,6 +212,7 @@ export async function claimAgentProfile(
   const agentRef = doc(db, 'agents', agent.agentId);
   try {
     await runTransaction(db, async (tx) => {
+      const userSnap = await tx.get(userRef);
       const agentSnap = await tx.get(agentRef);
       if (!agentSnap.exists()) {
         throw new Error('Selected agent profile no longer exists.');
@@ -195,8 +225,28 @@ export async function claimAgentProfile(
         throw new Error('This Agent ID is already linked to another account. Contact WFM Admin.');
       }
 
+      // Release previously linked agent profile if switching to a different one
+      const prevAgentId = userSnap.exists()
+        ? (userSnap.data() as UserAccount).agentId
+        : '';
+      let prevAgentRefToRelease: ReturnType<typeof doc> | null = null;
+      if (prevAgentId && prevAgentId !== agent.agentId) {
+        const oldRef = doc(db, 'agents', prevAgentId);
+        const oldSnap = await tx.get(oldRef);
+        if (oldSnap.exists() && (oldSnap.data() as AgentProfile).claimedUid === uid) {
+          prevAgentRefToRelease = oldRef;
+        }
+      }
+
       const nextRole: UserRole =
         currentRole === 'admin' ? 'admin' : liveAgent.role === 'admin' ? 'agent' : liveAgent.role;
+
+      if (prevAgentRefToRelease) {
+        tx.update(prevAgentRefToRelease, {
+          claimedUid: '',
+          updatedAt: serverTimestamp(),
+        });
+      }
 
       tx.update(agentRef, {
         claimedUid: uid,
@@ -218,6 +268,107 @@ export async function claimAgentProfile(
       throw error;
     }
     handleFirestoreError(error, OperationType.UPDATE, `agents/${agent.agentId}`);
+  }
+}
+
+export async function unlinkAgentProfile(
+  uid: string,
+  currentAgentId: string,
+  currentRole: UserRole
+): Promise<void> {
+  const userRef = doc(db, 'users', uid);
+  try {
+    await runTransaction(db, async (tx) => {
+      const userSnap = await tx.get(userRef);
+      const liveUser = userSnap.exists() ? (userSnap.data() as UserAccount) : null;
+      const targetAgentId = currentAgentId || liveUser?.agentId || '';
+
+      let shouldClearAgent = false;
+      const agentRef = targetAgentId ? doc(db, 'agents', targetAgentId) : null;
+      if (agentRef) {
+        const agentSnap = await tx.get(agentRef);
+        if (agentSnap.exists()) {
+          const liveAgent = agentSnap.data() as AgentProfile;
+          if (liveAgent.claimedUid === uid || currentRole === 'admin') {
+            shouldClearAgent = true;
+          }
+        }
+      }
+
+      if (agentRef && shouldClearAgent) {
+        tx.update(agentRef, {
+          claimedUid: '',
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      if (liveUser) {
+        tx.update(userRef, {
+          agentId: '',
+          agentName: '',
+          lobId: '',
+          lobName: '',
+          teamLeader: '',
+          role: currentRole === 'admin' ? 'admin' : 'agent',
+          updatedAt: serverTimestamp(),
+        });
+      }
+    });
+  } catch (error) {
+    if (error instanceof Error && !error.message.includes('Missing or insufficient permissions')) {
+      throw error;
+    }
+    handleFirestoreError(error, OperationType.UPDATE, `users/${uid}`);
+  }
+}
+
+export async function adminUnlinkAgent(agentId: string): Promise<void> {
+  const agentRef = doc(db, 'agents', agentId);
+  try {
+    await runTransaction(db, async (tx) => {
+      const agentSnap = await tx.get(agentRef);
+      if (!agentSnap.exists()) {
+        throw new Error('Agent profile not found.');
+      }
+      const liveAgent = agentSnap.data() as AgentProfile;
+      const claimedUid = liveAgent.claimedUid;
+
+      let userRefToClear: ReturnType<typeof doc> | null = null;
+      let nextUserRole: UserRole = 'agent';
+      if (claimedUid) {
+        const uRef = doc(db, 'users', claimedUid);
+        const uSnap = await tx.get(uRef);
+        if (uSnap.exists()) {
+          const u = uSnap.data() as UserAccount;
+          if (u.agentId === agentId) {
+            userRefToClear = uRef;
+            nextUserRole = u.role === 'admin' ? 'admin' : 'agent';
+          }
+        }
+      }
+
+      tx.update(agentRef, {
+        claimedUid: '',
+        updatedAt: serverTimestamp(),
+      });
+
+      if (userRefToClear) {
+        tx.update(userRefToClear, {
+          agentId: '',
+          agentName: '',
+          lobId: '',
+          lobName: '',
+          teamLeader: '',
+          role: nextUserRole,
+          updatedAt: serverTimestamp(),
+        });
+      }
+    });
+  } catch (error) {
+    if (error instanceof Error && !error.message.includes('Missing or insufficient permissions')) {
+      throw error;
+    }
+    handleFirestoreError(error, OperationType.UPDATE, `agents/${agentId}`);
   }
 }
 
@@ -272,16 +423,16 @@ export async function seedSampleRosterAndRequests(
     };
 
   const sampleAgents: Array<Omit<AgentProfile, 'updatedAt'>> = [
-    { agentId: 'AG-1001', agentName: 'Camille Laurent', lobId: 'asl', lobName: 'ASL', teamLeader: 'Maria Santos', teamLeaderUid: adminUid, role: 'agent', claimedUid: '', active: true },
-    { agentId: 'AG-1002', agentName: 'Rafael Mendoza', lobId: 'asl', lobName: 'ASL', teamLeader: 'Maria Santos', teamLeaderUid: adminUid, role: 'agent', claimedUid: '', active: true },
-    { agentId: 'AG-1003', agentName: 'Hannah Reyes', lobId: 'asl', lobName: 'ASL', teamLeader: 'Maria Santos', teamLeaderUid: adminUid, role: 'agent', claimedUid: '', active: true },
-    { agentId: 'AG-1004', agentName: 'Devon Brooks', lobId: 'asl', lobName: 'ASL', teamLeader: 'Kenji Takahashi', teamLeaderUid: '', role: 'agent', claimedUid: '', active: true },
-    { agentId: 'AG-2001', agentName: 'Priya Nair', lobId: 'promo', lobName: 'Promo', teamLeader: 'Carlos Rivera', teamLeaderUid: '', role: 'agent', claimedUid: '', active: true },
-    { agentId: 'AG-2002', agentName: 'Liam OConnor', lobId: 'promo', lobName: 'Promo', teamLeader: 'Carlos Rivera', teamLeaderUid: '', role: 'agent', claimedUid: '', active: true },
-    { agentId: 'AG-2003', agentName: 'Sofia Navarro', lobId: 'promo', lobName: 'Promo', teamLeader: 'Carlos Rivera', teamLeaderUid: '', role: 'agent', claimedUid: '', active: true },
-    { agentId: 'AG-3001', agentName: 'Lucas Moreau', lobId: 'france', lobName: 'France', teamLeader: 'Claire Dubois', teamLeaderUid: '', role: 'agent', claimedUid: '', active: true },
-    { agentId: 'AG-3002', agentName: 'Chloe Bernard', lobId: 'france', lobName: 'France', teamLeader: 'Claire Dubois', teamLeaderUid: '', role: 'agent', claimedUid: '', active: true },
-    { agentId: 'TL-001', agentName: 'Maria Santos', lobId: 'asl', lobName: 'ASL', teamLeader: 'WFM Ops', teamLeaderUid: adminUid, role: 'tl', claimedUid: adminUid, active: true },
+    { agentId: 'AG-1001', agentName: 'Camille Laurent', lobId: 'asl', lobName: 'ASL', teamLeader: 'Maria Santos', teamLeaderUid: adminUid, role: 'agent', shift: 'AM', alBalance: 12, slBalance: 10, claimedUid: '', active: true },
+    { agentId: 'AG-1002', agentName: 'Rafael Mendoza', lobId: 'asl', lobName: 'ASL', teamLeader: 'Maria Santos', teamLeaderUid: adminUid, role: 'agent', shift: 'AM', alBalance: 12, slBalance: 10, claimedUid: '', active: true },
+    { agentId: 'AG-1003', agentName: 'Hannah Reyes', lobId: 'asl', lobName: 'ASL', teamLeader: 'Maria Santos', teamLeaderUid: adminUid, role: 'agent', shift: 'Mid', alBalance: 15, slBalance: 10, claimedUid: '', active: true },
+    { agentId: 'AG-1004', agentName: 'Devon Brooks', lobId: 'asl', lobName: 'ASL', teamLeader: 'Kenji Takahashi', teamLeaderUid: '', role: 'agent', shift: 'Night', alBalance: 12, slBalance: 10, claimedUid: '', active: true },
+    { agentId: 'AG-2001', agentName: 'Priya Nair', lobId: 'promo', lobName: 'Promo', teamLeader: 'Carlos Rivera', teamLeaderUid: '', role: 'agent', shift: 'AM', alBalance: 12, slBalance: 10, claimedUid: '', active: true },
+    { agentId: 'AG-2002', agentName: 'Liam OConnor', lobId: 'promo', lobName: 'Promo', teamLeader: 'Carlos Rivera', teamLeaderUid: '', role: 'agent', shift: 'Mid', alBalance: 12, slBalance: 10, claimedUid: '', active: true },
+    { agentId: 'AG-2003', agentName: 'Sofia Navarro', lobId: 'promo', lobName: 'Promo', teamLeader: 'Carlos Rivera', teamLeaderUid: '', role: 'agent', shift: 'Mid', alBalance: 12, slBalance: 10, claimedUid: '', active: true },
+    { agentId: 'AG-3001', agentName: 'Lucas Moreau', lobId: 'france', lobName: 'France', teamLeader: 'Claire Dubois', teamLeaderUid: '', role: 'agent', shift: 'AM', alBalance: 18, slBalance: 10, claimedUid: '', active: true },
+    { agentId: 'AG-3002', agentName: 'Chloe Bernard', lobId: 'france', lobName: 'France', teamLeader: 'Claire Dubois', teamLeaderUid: '', role: 'agent', shift: 'Night', alBalance: 18, slBalance: 10, claimedUid: '', active: true },
+    { agentId: 'TL-001', agentName: 'Maria Santos', lobId: 'asl', lobName: 'ASL', teamLeader: 'WFM Ops', teamLeaderUid: adminUid, role: 'tl', shift: 'AM', alBalance: 15, slBalance: 10, claimedUid: '', active: true },
   ];
 
   try {
@@ -373,6 +524,16 @@ export async function seedSampleRosterAndRequests(
           createdAt: serverTimestamp(),
         });
 
+        const sampleAudit: AuditLogEntry[] = [
+          makeAuditEntry('Submitted', s.agent.agentName, 'Agent', s.reason),
+        ];
+        if (s.status !== 'Pending') {
+          sampleAudit.push(makeAuditEntry('TL Approved', s.agent.teamLeader, 'Team Leader', 'Coverage verified'));
+        }
+        if (s.status === 'WFM Approved') {
+          sampleAudit.push(makeAuditEntry('WFM Approved', adminName, 'WFM Admin', 'Approved within LOB quota'));
+        }
+
         tx.set(doc(db, 'requests', reqId), {
           id: reqId,
           ownerUid: adminUid,
@@ -382,16 +543,21 @@ export async function seedSampleRosterAndRequests(
           lobName: lob.name,
           teamLeader: s.agent.teamLeader,
           teamLeaderUid: s.agent.teamLeaderUid,
+          shift: s.agent.shift ?? 'AM',
           date: s.date,
           isWeekend,
           code: s.code,
           swapPartnerName: s.swapPartnerName,
+          swapPartnerAgentId: s.code === 'SWAP' ? 'AG-2003' : '',
+          swapPartnerUid: '',
+          swapPartnerStatus: s.code === 'SWAP' ? 'Accepted' : 'N/A',
           reason: s.reason,
           status: s.status,
           tlNote: s.status !== 'Pending' ? 'Coverage verified' : '',
           wfmNote: s.status === 'WFM Approved' ? 'Approved within LOB quota' : '',
           tlReviewedBy: s.status !== 'Pending' ? s.agent.teamLeader : '',
           wfmReviewedBy: s.status === 'WFM Approved' ? adminName : '',
+          auditLog: sampleAudit,
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         });
@@ -422,13 +588,24 @@ export async function submitScheduleRequests(params: {
   dates: string[];
   code: RequestCode;
   swapPartnerName: string;
+  swapPartnerAgentId?: string;
+  swapPartnerUid?: string;
   reason: string;
 }): Promise<SubmitResult> {
   const succeededDates: string[] = [];
   const failedDates: Array<{ date: string; reason: string }> = [];
 
   const cleanPartner = sanitizeText(params.swapPartnerName, VALIDATION_LIMITS.NAME_MAX);
+  const cleanPartnerAgentId =
+    params.code === 'SWAP' && params.swapPartnerAgentId
+      ? sanitizeAgentId(params.swapPartnerAgentId)
+      : '';
+  const cleanPartnerUid =
+    params.code === 'SWAP' && params.swapPartnerUid ? params.swapPartnerUid : '';
+  const swapPartnerStatus: SwapPartnerStatus =
+    params.code === 'SWAP' && (cleanPartnerUid || cleanPartnerAgentId) ? 'Pending' : 'N/A';
   const cleanReason = sanitizeText(params.reason, VALIDATION_LIMITS.REASON_MAX);
+  const agentShift: ShiftWindow = normalizeShiftWindow(params.agent.shift);
 
   // Submit each date in its own atomic transaction to guarantee race-free quota & duplicate checks
   for (const dateStr of params.dates) {
@@ -501,16 +678,28 @@ export async function submitScheduleRequests(params: {
           lobName: params.lob.name,
           teamLeader: params.agent.teamLeader,
           teamLeaderUid: params.agent.teamLeaderUid,
+          shift: agentShift,
           date: dateStr,
           isWeekend,
           code: params.code,
           swapPartnerName: params.code === 'SWAP' ? cleanPartner : '',
+          swapPartnerAgentId: cleanPartnerAgentId,
+          swapPartnerUid: cleanPartnerUid,
+          swapPartnerStatus,
           reason: cleanReason,
           status: 'Pending',
           tlNote: '',
           wfmNote: '',
           tlReviewedBy: '',
           wfmReviewedBy: '',
+          auditLog: [
+            makeAuditEntry(
+              params.code === 'SWAP' ? `Submitted SWAP w/ ${cleanPartner}` : `Submitted ${params.code}`,
+              params.agent.agentName,
+              'Agent',
+              cleanReason
+            ),
+          ],
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         });
@@ -571,6 +760,60 @@ export async function cancelPendingRequest(req: ScheduleRequest): Promise<void> 
   }
 }
 
+export async function respondToSwapRequest(params: {
+  request: ScheduleRequest;
+  decision: 'Accepted' | 'Declined';
+  responderName: string;
+}): Promise<void> {
+  const { request: req, decision, responderName } = params;
+  const reqRef = doc(db, 'requests', req.id);
+  const lockRef = doc(db, 'dateLocks', `${req.agentId}_${req.date}`);
+
+  try {
+    await runTransaction(db, async (tx) => {
+      const [reqSnap, lockSnap] = await Promise.all([tx.get(reqRef), tx.get(lockRef)]);
+      if (!reqSnap.exists()) throw new Error('Swap request no longer exists.');
+      const liveReq = reqSnap.data() as ScheduleRequest;
+      if (liveReq.code !== 'SWAP' || liveReq.status !== 'Pending') {
+        throw new Error('This swap request is no longer awaiting confirmation.');
+      }
+
+      const nextAudit = appendAuditLog(
+        liveReq.auditLog,
+        makeAuditEntry(
+          decision === 'Accepted' ? 'Swap Partner Accepted' : 'Swap Partner Declined',
+          responderName,
+          'Swap Partner',
+          decision === 'Accepted' ? 'Confirmed shift swap agreement' : 'Declined shift swap'
+        )
+      );
+
+      if (decision === 'Accepted') {
+        tx.update(reqRef, {
+          swapPartnerStatus: 'Accepted',
+          auditLog: nextAudit,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        tx.update(reqRef, {
+          swapPartnerStatus: 'Declined',
+          status: 'Rejected',
+          auditLog: nextAudit,
+          updatedAt: serverTimestamp(),
+        });
+        if (lockSnap.exists()) {
+          tx.delete(lockRef);
+        }
+      }
+    });
+  } catch (error) {
+    if (error instanceof Error && !error.message.includes('Missing or insufficient permissions')) {
+      throw error;
+    }
+    handleFirestoreError(error, OperationType.UPDATE, `requests/${req.id}`);
+  }
+}
+
 export async function reviewRequestAsTL(params: {
   request: ScheduleRequest;
   decision: 'TL Approved' | 'Rejected';
@@ -599,10 +842,21 @@ export async function reviewRequestAsTL(params: {
         throw new Error(`Request is already ${liveReq.status}.`);
       }
 
+      const nextAudit = appendAuditLog(
+        liveReq.auditLog,
+        makeAuditEntry(
+          decision === 'TL Approved' ? 'TL Approved' : 'TL Rejected',
+          cleanReviewer,
+          'Team Leader',
+          cleanNote
+        )
+      );
+
       tx.update(reqRef, {
         status: decision,
         tlNote: cleanNote,
         tlReviewedBy: cleanReviewer,
+        auditLog: nextAudit,
         updatedAt: serverTimestamp(),
       });
 
@@ -657,10 +911,21 @@ export async function reviewRequestAsWFM(params: {
       const liveReq = reqSnap.data() as ScheduleRequest;
       const wasActive = liveReq.status !== 'Rejected';
 
+      const nextAudit = appendAuditLog(
+        liveReq.auditLog,
+        makeAuditEntry(
+          decision === 'WFM Approved' ? 'WFM Approved' : 'WFM Rejected',
+          cleanReviewer,
+          'WFM Admin',
+          cleanNote
+        )
+      );
+
       tx.update(reqRef, {
         status: decision,
         wfmNote: cleanNote,
         wfmReviewedBy: cleanReviewer,
+        auditLog: nextAudit,
         updatedAt: serverTimestamp(),
       });
 
@@ -685,6 +950,218 @@ export async function reviewRequestAsWFM(params: {
       throw error;
     }
     handleFirestoreError(error, OperationType.UPDATE, `requests/${req.id}`);
+  }
+}
+
+export async function bulkReviewRequestsAsTL(params: {
+  requests: ScheduleRequest[];
+  decision: 'TL Approved' | 'Rejected';
+  note: string;
+  reviewerName: string;
+}): Promise<{ succeeded: number; failed: number }> {
+  let succeeded = 0;
+  let failed = 0;
+  for (const req of params.requests) {
+    try {
+      await reviewRequestAsTL({
+        request: req,
+        decision: params.decision,
+        note: params.note,
+        reviewerName: params.reviewerName,
+      });
+      succeeded += 1;
+    } catch {
+      failed += 1;
+    }
+  }
+  return { succeeded, failed };
+}
+
+export async function bulkReviewRequestsAsWFM(params: {
+  requests: ScheduleRequest[];
+  decision: 'WFM Approved' | 'Rejected';
+  note: string;
+  reviewerName: string;
+}): Promise<{ succeeded: number; failed: number }> {
+  let succeeded = 0;
+  let failed = 0;
+  for (const req of params.requests) {
+    try {
+      await reviewRequestAsWFM({
+        request: req,
+        decision: params.decision,
+        note: params.note,
+        reviewerName: params.reviewerName,
+      });
+      succeeded += 1;
+    } catch {
+      failed += 1;
+    }
+  }
+  return { succeeded, failed };
+}
+
+// ============================================================================
+// WAITLIST QUEUE FOR FULL DATES
+// ============================================================================
+
+export async function joinWaitlist(params: {
+  uid: string;
+  agent: AgentProfile;
+  lob: LobConfig;
+  date: string;
+  code: Exclude<RequestCode, 'SWAP'>;
+  reason: string;
+}): Promise<void> {
+  const entryId = `${params.agent.agentId}_${params.date}`;
+  const entryRef = doc(db, 'waitlist', entryId);
+  const cleanReason = sanitizeText(params.reason, VALIDATION_LIMITS.REASON_MAX);
+  const shift: ShiftWindow = normalizeShiftWindow(params.agent.shift);
+
+  try {
+    const existing = await getDoc(entryRef);
+    if (existing.exists() && (existing.data() as WaitlistEntry).status === 'Waiting') {
+      throw new Error(`You are already on the waitlist for ${params.date}.`);
+    }
+
+    await setDoc(entryRef, {
+      id: entryId,
+      ownerUid: params.uid,
+      agentId: params.agent.agentId,
+      agentName: params.agent.agentName,
+      lobId: params.lob.id,
+      lobName: params.lob.name,
+      teamLeader: params.agent.teamLeader,
+      teamLeaderUid: params.agent.teamLeaderUid,
+      shift,
+      date: params.date,
+      code: params.code,
+      reason: cleanReason,
+      status: 'Waiting',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    if (error instanceof Error && !error.message.includes('Missing or insufficient permissions')) {
+      throw error;
+    }
+    handleFirestoreError(error, OperationType.CREATE, `waitlist/${entryId}`);
+  }
+}
+
+export async function leaveWaitlist(entryId: string): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'waitlist', entryId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `waitlist/${entryId}`);
+  }
+}
+
+export async function promoteWaitlistEntry(params: {
+  entry: WaitlistEntry;
+  lob: LobConfig;
+  reviewerName: string;
+}): Promise<void> {
+  const { entry, lob, reviewerName } = params;
+  const entryRef = doc(db, 'waitlist', entry.id);
+  const lockId = `${entry.agentId}_${entry.date}`;
+  const lockRef = doc(db, 'dateLocks', lockId);
+  const quotaKey = `${entry.lobId}_${entry.date}`;
+  const quotaRef = doc(db, 'dailyQuotas', quotaKey);
+  const reqId = `req_${entry.agentId}_${entry.date.replace(/-/g, '')}_${Math.random().toString(36).slice(2, 7)}`;
+  const reqRef = doc(db, 'requests', reqId);
+  const isWeekend = isWeekendDate(entry.date);
+  const baseCap = calculateDailyCap(lob, entry.date);
+  const cleanReviewer = sanitizeText(reviewerName, VALIDATION_LIMITS.NAME_MAX);
+
+  try {
+    await runTransaction(db, async (tx) => {
+      const [entrySnap, lockSnap, quotaSnap] = await Promise.all([
+        tx.get(entryRef),
+        tx.get(lockRef),
+        tx.get(quotaRef),
+      ]);
+
+      if (!entrySnap.exists() || (entrySnap.data() as WaitlistEntry).status !== 'Waiting') {
+        throw new Error('This waitlist entry is no longer waiting.');
+      }
+      if (lockSnap.exists()) {
+        throw new Error('Agent already has an active request on this date.');
+      }
+
+      const currentUsed = quotaSnap.exists() ? (quotaSnap.data().usedSlots as number) : 0;
+      const nextUsed = currentUsed + 1;
+      const nextMax = Math.max(baseCap, nextUsed);
+
+      if (quotaSnap.exists()) {
+        tx.update(quotaRef, {
+          usedSlots: nextUsed,
+          maxSlots: nextMax,
+          lastRequestId: reqId,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        tx.set(quotaRef, {
+          lobId: entry.lobId,
+          date: entry.date,
+          isWeekend,
+          usedSlots: 1,
+          maxSlots: nextMax,
+          lastRequestId: reqId,
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      tx.set(lockRef, {
+        agentId: entry.agentId,
+        ownerUid: entry.ownerUid,
+        date: entry.date,
+        requestId: reqId,
+        teamLeaderUid: entry.teamLeaderUid,
+        createdAt: serverTimestamp(),
+      });
+
+      tx.set(reqRef, {
+        id: reqId,
+        ownerUid: entry.ownerUid,
+        agentId: entry.agentId,
+        agentName: entry.agentName,
+        lobId: entry.lobId,
+        lobName: entry.lobName,
+        teamLeader: entry.teamLeader,
+        teamLeaderUid: entry.teamLeaderUid,
+        shift: entry.shift,
+        date: entry.date,
+        isWeekend,
+        code: entry.code,
+        swapPartnerName: '',
+        swapPartnerAgentId: '',
+        swapPartnerUid: '',
+        swapPartnerStatus: 'N/A',
+        reason: entry.reason,
+        status: 'WFM Approved',
+        tlNote: '',
+        wfmNote: 'Promoted from waitlist',
+        tlReviewedBy: '',
+        wfmReviewedBy: cleanReviewer,
+        auditLog: [
+          makeAuditEntry('Joined Waitlist', entry.agentName, 'Agent', entry.reason),
+          makeAuditEntry('Promoted from Waitlist', cleanReviewer, 'WFM Admin', 'Slot assigned & WFM Approved'),
+        ],
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+
+      tx.update(entryRef, {
+        status: 'Promoted',
+        updatedAt: serverTimestamp(),
+      });
+    });
+  } catch (error) {
+    if (error instanceof Error && !error.message.includes('Missing or insufficient permissions')) {
+      throw error;
+    }
+    handleFirestoreError(error, OperationType.WRITE, `waitlist/${entry.id}`);
   }
 }
 
@@ -755,6 +1232,7 @@ export async function saveWfmSettings(
       maxReqOffPerMonth: Math.max(1, Math.min(31, Math.round(settings.maxReqOffPerMonth))),
       weekendFairnessWindowDays: Math.max(7, Math.min(365, Math.round(settings.weekendFairnessWindowDays))),
       weekendFairnessThreshold: Math.max(1, Math.min(20, Math.round(settings.weekendFairnessThreshold))),
+      announcement: sanitizeText(settings.announcement ?? '', VALIDATION_LIMITS.ANNOUNCEMENT_MAX),
       updatedBy: adminUid,
       updatedAt: serverTimestamp(),
     });
@@ -769,6 +1247,20 @@ export async function upsertAgentProfile(
   const cleanId = sanitizeAgentId(agent.agentId);
   if (!cleanId) throw new Error('Valid Agent ID is required.');
   const path = `agents/${cleanId}`;
+  const al = Math.max(
+    0,
+    Math.min(
+      VALIDATION_LIMITS.LEAVE_BALANCE_MAX,
+      Math.round(typeof agent.alBalance === 'number' ? agent.alBalance : 12)
+    )
+  );
+  const sl = Math.max(
+    0,
+    Math.min(
+      VALIDATION_LIMITS.LEAVE_BALANCE_MAX,
+      Math.round(typeof agent.slBalance === 'number' ? agent.slBalance : 10)
+    )
+  );
 
   try {
     await setDoc(doc(db, 'agents', cleanId), {
@@ -779,6 +1271,9 @@ export async function upsertAgentProfile(
       teamLeader: sanitizeText(agent.teamLeader, VALIDATION_LIMITS.NAME_MAX),
       teamLeaderUid: agent.teamLeaderUid ?? '',
       role: agent.role,
+      shift: normalizeShiftWindow(agent.shift),
+      alBalance: al,
+      slBalance: sl,
       claimedUid: agent.claimedUid ?? '',
       active: Boolean(agent.active),
       updatedAt: serverTimestamp(),
@@ -836,6 +1331,9 @@ export async function bulkImportAgents(
           teamLeader: row.teamLeader,
           teamLeaderUid: tlUid,
           role: row.role,
+          shift: normalizeShiftWindow(row.shift ?? prev?.shift),
+          alBalance: row.alBalance ?? prev?.alBalance ?? 12,
+          slBalance: row.slBalance ?? prev?.slBalance ?? 10,
           claimedUid: prev?.claimedUid ?? '',
           active: true,
           updatedAt: serverTimestamp(),

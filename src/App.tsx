@@ -13,9 +13,11 @@ import {
   CheckCircle2,
   ClipboardCheck,
   LogOut,
+  Megaphone,
   Moon,
   Shield,
   Sun,
+  X,
   XCircle,
 } from 'lucide-react';
 import { AgentView } from './components/AgentView';
@@ -32,6 +34,7 @@ import {
   ensureUserAccount,
   seedSampleRosterAndRequests,
   seedStarterConfigIfEmpty,
+  unlinkAgentProfile,
 } from './lib/firestoreService';
 import {
   type AgentProfile,
@@ -40,6 +43,7 @@ import {
   type LobConfig,
   type ScheduleRequest,
   type UserAccount,
+  type WaitlistEntry,
   type WfmSettings,
 } from './types/wfm';
 
@@ -67,12 +71,15 @@ function ShiftDeskApp() {
   const [agents, setAgents] = useState<AgentProfile[]>([]);
   const [ownRequests, setOwnRequests] = useState<ScheduleRequest[]>([]);
   const [teamRequests, setTeamRequests] = useState<ScheduleRequest[]>([]);
+  const [swapPartnerRequests, setSwapPartnerRequests] = useState<ScheduleRequest[]>([]);
   const [adminRequests, setAdminRequests] = useState<ScheduleRequest[]>([]);
+  const [waitlist, setWaitlist] = useState<WaitlistEntry[]>([]);
   const [adminEmails, setAdminEmails] = useState<string[]>([]);
   const [quotaMap, setQuotaMap] = useState<Record<string, DailyQuota>>({});
 
   const [activeView, setActiveView] = useState<ActiveView>('agent');
   const [showProfilePicker, setShowProfilePicker] = useState(false);
+  const [dismissedAnnouncement, setDismissedAnnouncement] = useState('');
   const [toast, setToast] = useState<ToastState | null>(null);
 
   const notify = useCallback((message: string, tone: 'success' | 'error' = 'success') => {
@@ -94,7 +101,9 @@ function ShiftDeskApp() {
         setAgents([]);
         setOwnRequests([]);
         setTeamRequests([]);
+        setSwapPartnerRequests([]);
         setAdminRequests([]);
+        setWaitlist([]);
         setQuotaMap({});
         return;
       }
@@ -216,6 +225,20 @@ function ShiftDeskApp() {
       )
     );
 
+    // Waitlist listener
+    const waitlistQuery = isAdmin
+      ? collection(db, 'waitlist')
+      : query(collection(db, 'waitlist'), where('status', '==', 'Waiting'));
+    unsubs.push(
+      onSnapshot(
+        waitlistQuery,
+        (snap) => {
+          setWaitlist(snap.docs.map((d) => d.data() as WaitlistEntry));
+        },
+        (err) => handleFirestoreError(err, OperationType.LIST, 'waitlist')
+      )
+    );
+
     // Requests & Admin Emails listeners scoped strictly to security rule predicates
     if (isAdmin) {
       unsubs.push(
@@ -256,6 +279,16 @@ function ShiftDeskApp() {
           (err) => handleFirestoreError(err, OperationType.LIST, 'requests')
         )
       );
+
+      unsubs.push(
+        onSnapshot(
+          query(collection(db, 'requests'), where('swapPartnerUid', '==', uid)),
+          (snap) => {
+            setSwapPartnerRequests(snap.docs.map((d) => d.data() as ScheduleRequest));
+          },
+          (err) => handleFirestoreError(err, OperationType.LIST, 'requests')
+        )
+      );
     }
 
     return () => {
@@ -269,8 +302,9 @@ function ShiftDeskApp() {
     const map = new Map<string, ScheduleRequest>();
     for (const r of ownRequests) map.set(r.id, r);
     for (const r of teamRequests) map.set(r.id, r);
+    for (const r of swapPartnerRequests) map.set(r.id, r);
     return Array.from(map.values());
-  }, [isAdmin, adminRequests, ownRequests, teamRequests]);
+  }, [isAdmin, adminRequests, ownRequests, teamRequests, swapPartnerRequests]);
 
   const linkedAgentProfile = useMemo(() => {
     if (!account?.agentId) return null;
@@ -304,15 +338,32 @@ function ShiftDeskApp() {
     await signOut(auth);
   };
 
+  const handleUnlinkProfile = async () => {
+    if (!account || !account.agentId) return;
+    try {
+      await unlinkAgentProfile(account.uid, account.agentId, account.role);
+      setShowProfilePicker(false);
+      if (isAdmin) {
+        setActiveView('admin');
+      }
+      notify('Agent profile unlinked from your Google account.', 'success');
+    } catch (err) {
+      notify(
+        err instanceof Error ? err.message : 'Could not unlink profile.',
+        'error'
+      );
+    }
+  };
+
   if (!authReady || (firebaseUser && accountLoading && !account)) {
     return (
-      <div className="min-h-screen flex items-center justify-center bg-slate-50 dark:bg-[#090D16]">
+      <div className="min-h-screen flex items-center justify-center bg-[#F7F8FA] dark:bg-[#090A0F]">
         <div className="space-y-2 text-center">
-          <p className="text-base font-bold tracking-tight text-slate-900 dark:text-slate-100">
+          <p className="text-lg font-bold tracking-[-0.03em] text-zinc-950 dark:text-zinc-50">
             ShiftDesk
           </p>
-          <p className="text-xs text-slate-500 dark:text-slate-400">
-            Loading workspace...
+          <p className="text-xs text-zinc-500 dark:text-zinc-400">
+            Preparing your workspace…
           </p>
         </div>
       </div>
@@ -332,10 +383,10 @@ function ShiftDeskApp() {
     showProfilePicker || (activeView === 'agent' && !linkedAgentProfile);
 
   return (
-    <div className="min-h-screen flex flex-col bg-slate-50 dark:bg-[#090D16] text-slate-900 dark:text-slate-100">
-      {/* Top Navigation Bar (Strict 3-Zone Desktop Contract / Compact 48px Mobile Header) */}
-      <header className="no-print sticky top-0 z-30 border-b border-slate-200 dark:border-slate-800 bg-white/90 dark:bg-[#111827]/90 backdrop-blur-md">
-        <div className="mx-auto flex h-12 md:h-14 max-w-7xl items-center justify-between gap-4 md:gap-8 px-4 sm:px-6">
+    <div className="min-h-screen flex flex-col bg-[#F7F8FA] dark:bg-[#090A0F] text-zinc-950 dark:text-zinc-100">
+      {/* Top Navigation Bar (Strict 3-Zone Contract / Sleek 52px Mobile Header) */}
+      <header className="no-print sticky top-0 z-30 border-b border-zinc-200/70 dark:border-white/[0.07] bg-white/80 dark:bg-[#090A0F]/80 backdrop-blur-xl">
+        <div className="mx-auto flex h-13 md:h-15 max-w-6xl items-center justify-between gap-4 md:gap-8 px-4 sm:px-6">
           {/* Zone 1: Single-line Brand Wordmark */}
           <button
             type="button"
@@ -343,7 +394,7 @@ function ShiftDeskApp() {
               setShowProfilePicker(false);
               setActiveView(isAdmin && !linkedAgentProfile ? 'admin' : 'agent');
             }}
-            className="text-base md:text-lg font-bold tracking-tight text-slate-900 dark:text-slate-50 whitespace-nowrap shrink-0 cursor-pointer"
+            className="text-[17px] md:text-lg font-bold tracking-[-0.03em] text-zinc-950 dark:text-zinc-50 whitespace-nowrap shrink-0 cursor-pointer"
           >
             ShiftDesk
           </button>
@@ -351,7 +402,7 @@ function ShiftDeskApp() {
           {/* Zone 2: Desktop Single-Line Text Navigation Links */}
           <nav
             aria-label="Primary workspace navigation"
-            className="hidden md:flex items-center gap-6"
+            className="hidden md:flex items-center gap-7 h-full"
           >
             {availableNavItems.map((item) => {
               const active = activeView === item.key && !showProfilePicker;
@@ -363,25 +414,28 @@ function ShiftDeskApp() {
                     setShowProfilePicker(false);
                     setActiveView(item.key);
                   }}
-                  className={`py-1.5 text-sm font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer border-b-2 ${
+                  className={`relative flex h-full items-center text-[13.5px] font-medium transition-colors duration-150 whitespace-nowrap shrink-0 cursor-pointer ${
                     active
-                      ? 'border-blue-600 text-slate-900 dark:text-slate-50'
-                      : 'border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+                      ? 'text-zinc-950 dark:text-zinc-50'
+                      : 'text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100'
                   }`}
                 >
                   {item.label}
+                  {active && (
+                    <span className="absolute inset-x-0 bottom-0 h-[2px] rounded-full bg-zinc-950 dark:bg-white" />
+                  )}
                 </button>
               );
             })}
           </nav>
 
-          {/* Zone 3: Actions (Install PWA, Theme, Sign Out) */}
-          <div className="flex items-center gap-2 shrink-0">
+          {/* Zone 3: Quiet Actions + Install */}
+          <div className="flex items-center gap-1.5 shrink-0">
             <PWAInstallButton compact />
             <button
               type="button"
               onClick={toggleTheme}
-              className="flex h-9 w-9 md:h-10 md:w-10 items-center justify-center rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+              className="flex h-9 w-9 items-center justify-center rounded-full text-zinc-600 dark:text-zinc-400 hover:bg-zinc-100 dark:hover:bg-white/[0.06] hover:text-zinc-950 dark:hover:text-zinc-100 transition-colors duration-150 cursor-pointer"
               aria-label={`Switch to ${theme === 'dark' ? 'light' : 'dark'} mode`}
             >
               {theme === 'dark' ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
@@ -389,7 +443,7 @@ function ShiftDeskApp() {
             <button
               type="button"
               onClick={handleSignOut}
-              className="inline-flex h-9 md:h-10 items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-2.5 md:px-3 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              className="inline-flex h-9 items-center gap-1.5 rounded-full px-2.5 text-xs font-medium text-zinc-600 dark:text-zinc-400 hover:bg-zinc-100 dark:hover:bg-white/[0.06] hover:text-zinc-950 dark:hover:text-zinc-100 transition-colors duration-150 whitespace-nowrap shrink-0 cursor-pointer"
               aria-label="Sign out"
             >
               <LogOut className="h-3.5 w-3.5 shrink-0" />
@@ -399,8 +453,32 @@ function ShiftDeskApp() {
         </div>
       </header>
 
-      {/* Main Content Canvas (padding bottom for mobile fixed nav) */}
-      <main className="mx-auto w-full max-w-7xl flex-1 px-4 sm:px-6 pt-5 pb-20 md:pb-10">
+      {/* Main Content Canvas */}
+      <main className="mx-auto w-full max-w-6xl flex-1 px-4 sm:px-6 pt-5 sm:pt-7 pb-24 md:pb-12">
+        {/* WFM Notice Banner */}
+        {settings.announcement?.trim() &&
+          dismissedAnnouncement !== settings.announcement.trim() && (
+            <div
+              role="note"
+              className="no-print mb-5 flex items-start justify-between gap-3 rounded-2xl border border-blue-200/80 dark:border-blue-500/20 bg-blue-50/75 dark:bg-blue-500/[0.08] px-4 py-3 text-xs text-blue-950 dark:text-blue-100"
+            >
+              <div className="flex items-start gap-2.5 min-w-0">
+                <Megaphone className="h-4 w-4 shrink-0 text-blue-600 dark:text-blue-400 mt-0.5" />
+                <p className="leading-relaxed">
+                  <span className="font-semibold">WFM Notice:</span> {settings.announcement.trim()}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDismissedAnnouncement(settings.announcement?.trim() ?? '')}
+                aria-label="Dismiss notice"
+                className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-blue-700/70 dark:text-blue-300/70 hover:bg-blue-100/80 dark:hover:bg-blue-500/15 hover:text-blue-950 dark:hover:text-blue-100 transition-colors cursor-pointer"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          )}
+
         {needsProfileLink ? (
           <ProfileLinker
             account={account}
@@ -444,8 +522,10 @@ function ShiftDeskApp() {
             settings={settings}
             quotaMap={quotaMap}
             myRequests={allVisibleRequests}
+            waitlist={waitlist}
             lobTeammates={lobTeammates}
             onSwitchProfile={isAdmin ? () => setShowProfilePicker(true) : undefined}
+            onUnlinkProfile={handleUnlinkProfile}
             onNotify={notify}
           />
         ) : activeView === 'tl' && isTL ? (
@@ -465,29 +545,30 @@ function ShiftDeskApp() {
             settings={settings}
             agents={agents}
             requests={allVisibleRequests}
+            waitlist={waitlist}
             quotaMap={quotaMap}
             adminEmails={adminEmails}
             onNotify={notify}
           />
         ) : (
-          <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] p-8 text-center">
-            <p className="text-sm font-medium text-slate-900 dark:text-slate-100">
-              Setting up your workspace...
+          <div className="rounded-2xl border border-zinc-200/80 dark:border-white/[0.08] bg-white dark:bg-[#12141C] p-8 text-center shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
+            <p className="text-sm font-semibold text-zinc-950 dark:text-zinc-50">
+              Setting up your workspace…
             </p>
-            <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-              Waiting for LOB configuration from Firestore.
+            <p className="mt-1 text-xs text-zinc-500 dark:text-zinc-400">
+              Syncing LOB configuration from Firestore.
             </p>
           </div>
         )}
       </main>
 
-      {/* Mobile Fixed Bottom Navigation Bar (h-14 = 56px; combined w/ 48px top bar = 104px <= 15% mobile height) */}
+      {/* Mobile Fixed Bottom Tab Bar */}
       <nav
         aria-label="Mobile bottom navigation"
-        className="no-print md:hidden fixed bottom-0 left-0 right-0 z-40 border-t border-slate-200 dark:border-slate-800 bg-white/95 dark:bg-[#111827]/95 backdrop-blur-md pb-safe"
+        className="no-print md:hidden fixed bottom-0 left-0 right-0 z-40 border-t border-zinc-200/80 dark:border-white/[0.08] bg-white/90 dark:bg-[#0E1017]/90 backdrop-blur-xl pb-safe"
       >
         <div
-          className={`grid h-14 items-center ${
+          className={`grid h-14 items-stretch ${
             availableNavItems.length === 3
               ? 'grid-cols-3'
               : availableNavItems.length === 2
@@ -506,34 +587,37 @@ function ShiftDeskApp() {
                   setShowProfilePicker(false);
                   setActiveView(item.key);
                 }}
-                className={`flex min-h-[48px] flex-col items-center justify-center gap-0.5 transition-colors cursor-pointer ${
+                className={`relative flex min-h-[48px] flex-col items-center justify-center gap-1 transition-colors duration-150 cursor-pointer ${
                   active
-                    ? 'text-blue-600 dark:text-blue-400 font-semibold'
-                    : 'text-slate-500 dark:text-slate-400'
+                    ? 'text-zinc-950 dark:text-white font-semibold'
+                    : 'text-zinc-400 dark:text-zinc-500 hover:text-zinc-700 dark:hover:text-zinc-300'
                 }`}
               >
-                <Icon className="h-5 w-5" />
-                <span className="text-[11px] leading-none">{item.label}</span>
+                {active && (
+                  <span className="absolute top-0 left-1/2 h-[2px] w-8 -translate-x-1/2 rounded-full bg-zinc-950 dark:bg-white" />
+                )}
+                <Icon className="h-[19px] w-[19px]" />
+                <span className="text-[10.5px] leading-none tracking-[-0.01em]">{item.label}</span>
               </button>
             );
           })}
         </div>
       </nav>
 
-      {/* Toast Notification */}
+      {/* Floating Toast Notification */}
       {toast && (
         <div
           role="status"
-          className={`no-print fixed top-16 right-4 z-50 flex max-w-sm items-center gap-2.5 rounded-xl border px-4 py-3 text-xs font-medium shadow-lg ${
+          className={`no-print fixed top-16 right-4 z-50 flex max-w-sm items-center gap-2.5 rounded-xl border px-4 py-3 text-xs font-medium shadow-lg backdrop-blur-md ${
             toast.tone === 'error'
-              ? 'border-rose-200 dark:border-rose-900 bg-rose-50 dark:bg-rose-950 text-rose-800 dark:text-rose-200'
-              : 'border-emerald-200 dark:border-emerald-900 bg-emerald-50 dark:bg-emerald-950 text-emerald-900 dark:text-emerald-100'
+              ? 'border-rose-200/80 dark:border-rose-500/25 bg-white/95 dark:bg-[#191217]/95 text-rose-800 dark:text-rose-200'
+              : 'border-zinc-200/80 dark:border-white/[0.1] bg-zinc-950/95 dark:bg-white/95 text-white dark:text-zinc-950'
           }`}
         >
           {toast.tone === 'error' ? (
             <XCircle className="h-4 w-4 shrink-0 text-rose-600 dark:text-rose-400" />
           ) : (
-            <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+            <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400 dark:text-emerald-600" />
           )}
           <span>{toast.message}</span>
         </div>

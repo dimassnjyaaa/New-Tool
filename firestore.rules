@@ -155,7 +155,7 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'cutoffDaysBeforeWeekStart', 'weekStartDay', 'maxReqOffPerWeek',
           'maxReqOffPerMonth', 'weekendFairnessWindowDays', 'weekendFairnessThreshold',
-          'updatedAt', 'updatedBy'
+          'announcement', 'updatedAt', 'updatedBy'
         ])
         && data.cutoffDaysBeforeWeekStart is int && data.cutoffDaysBeforeWeekStart >= 0 && data.cutoffDaysBeforeWeekStart <= 30
         && data.weekStartDay is int && data.weekStartDay >= 0 && data.weekStartDay <= 6
@@ -163,6 +163,7 @@ service cloud.firestore {
         && data.maxReqOffPerMonth is int && data.maxReqOffPerMonth >= 1 && data.maxReqOffPerMonth <= 31
         && data.weekendFairnessWindowDays is int && data.weekendFairnessWindowDays >= 7 && data.weekendFairnessWindowDays <= 365
         && data.weekendFairnessThreshold is int && data.weekendFairnessThreshold >= 1 && data.weekendFairnessThreshold <= 20
+        && (!('announcement' in data) || (data.announcement is string && data.announcement.size() <= 240))
         && data.updatedAt is timestamp
         && data.updatedBy is string && data.updatedBy.size() >= 1 && data.updatedBy.size() <= 128;
     }
@@ -174,7 +175,8 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'agentId', 'agentName', 'lobId', 'lobName', 'teamLeader',
-          'teamLeaderUid', 'role', 'claimedUid', 'active', 'updatedAt'
+          'teamLeaderUid', 'role', 'shift', 'alBalance', 'slBalance',
+          'claimedUid', 'active', 'updatedAt'
         ])
         && data.agentId is string && data.agentId == agentId && data.agentId.size() <= 32 && isValidId(data.agentId)
         && data.agentName is string && data.agentName.size() >= 1 && data.agentName.size() <= 100
@@ -183,6 +185,9 @@ service cloud.firestore {
         && data.teamLeader is string && data.teamLeader.size() >= 1 && data.teamLeader.size() <= 100
         && isValidOptionalId(data.teamLeaderUid)
         && data.role is string && data.role in ['agent', 'tl', 'admin']
+        && (!('shift' in data) || (data.shift is string && data.shift in ['AM', 'Mid', 'Night']))
+        && (!('alBalance' in data) || (data.alBalance is int && data.alBalance >= 0 && data.alBalance <= 365))
+        && (!('slBalance' in data) || (data.slBalance is int && data.slBalance >= 0 && data.slBalance <= 365))
         && isValidOptionalId(data.claimedUid)
         && data.active is bool
         && data.updatedAt is timestamp;
@@ -215,6 +220,17 @@ service cloud.firestore {
         && data.createdAt is timestamp;
     }
 
+    function isValidAuditEntry(entry) {
+      return entry is map
+        && entry.keys().hasAll(['action', 'actorName', 'actorRole', 'note', 'at'])
+        && entry.keys().hasOnly(['action', 'actorName', 'actorRole', 'note', 'at'])
+        && entry.action is string && entry.action.size() >= 1 && entry.action.size() <= 60
+        && entry.actorName is string && entry.actorName.size() >= 1 && entry.actorName.size() <= 100
+        && entry.actorRole is string && entry.actorRole.size() >= 1 && entry.actorRole.size() <= 30
+        && entry.note is string && entry.note.size() <= 300
+        && entry.at is string && entry.at.size() >= 10 && entry.at.size() <= 40;
+    }
+
     function isValidScheduleRequest(data, requestId) {
       return data.keys().hasAll([
           'id', 'ownerUid', 'agentId', 'agentName', 'lobId', 'lobName',
@@ -224,9 +240,10 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'id', 'ownerUid', 'agentId', 'agentName', 'lobId', 'lobName',
-          'teamLeader', 'teamLeaderUid', 'date', 'isWeekend', 'code',
-          'swapPartnerName', 'reason', 'status', 'tlNote', 'wfmNote',
-          'tlReviewedBy', 'wfmReviewedBy', 'createdAt', 'updatedAt'
+          'teamLeader', 'teamLeaderUid', 'shift', 'date', 'isWeekend', 'code',
+          'swapPartnerName', 'swapPartnerAgentId', 'swapPartnerUid', 'swapPartnerStatus',
+          'reason', 'status', 'tlNote', 'wfmNote',
+          'tlReviewedBy', 'wfmReviewedBy', 'auditLog', 'createdAt', 'updatedAt'
         ])
         && data.id is string && data.id == requestId && isValidId(data.id)
         && data.ownerUid is string && isValidId(data.ownerUid)
@@ -236,18 +253,52 @@ service cloud.firestore {
         && data.lobName is string && data.lobName.size() >= 1 && data.lobName.size() <= 64
         && data.teamLeader is string && data.teamLeader.size() >= 1 && data.teamLeader.size() <= 100
         && isValidOptionalId(data.teamLeaderUid)
+        && (!('shift' in data) || (data.shift is string && data.shift in ['AM', 'Mid', 'Night']))
         && isValidDateStr(data.date)
         && data.isWeekend is bool
         && data.isWeekend == isWeekendDateStr(data.date)
         && data.code is string && data.code in ['REQ OFF', 'AL', 'SL', 'EL', 'SWAP']
         && data.swapPartnerName is string && data.swapPartnerName.size() <= 100
         && (data.code != 'SWAP' || data.swapPartnerName.size() >= 1)
+        && (!('swapPartnerAgentId' in data) || (data.swapPartnerAgentId is string && data.swapPartnerAgentId.size() <= 32 && data.swapPartnerAgentId.matches('^[a-zA-Z0-9_\\-]*$')))
+        && (!('swapPartnerUid' in data) || isValidOptionalId(data.swapPartnerUid))
+        && (!('swapPartnerStatus' in data) || (data.swapPartnerStatus is string && data.swapPartnerStatus in ['N/A', 'Pending', 'Accepted', 'Declined']))
         && data.reason is string && data.reason.size() <= 300
         && data.status is string && data.status in ['Pending', 'TL Approved', 'WFM Approved', 'Rejected']
         && data.tlNote is string && data.tlNote.size() <= 300
         && data.wfmNote is string && data.wfmNote.size() <= 300
         && data.tlReviewedBy is string && data.tlReviewedBy.size() <= 100
         && data.wfmReviewedBy is string && data.wfmReviewedBy.size() <= 100
+        && (!('auditLog' in data) || (data.auditLog is list && data.auditLog.size() <= 20 && (data.auditLog.size() == 0 || isValidAuditEntry(data.auditLog[0]))))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidWaitlistEntry(data, entryId) {
+      return data.keys().hasAll([
+          'id', 'ownerUid', 'agentId', 'agentName', 'lobId', 'lobName',
+          'teamLeader', 'teamLeaderUid', 'shift', 'date', 'code',
+          'reason', 'status', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ownerUid', 'agentId', 'agentName', 'lobId', 'lobName',
+          'teamLeader', 'teamLeaderUid', 'shift', 'date', 'code',
+          'reason', 'status', 'createdAt', 'updatedAt'
+        ])
+        && data.id is string && data.id == entryId && isValidId(data.id)
+        && data.ownerUid is string && isValidId(data.ownerUid)
+        && data.agentId is string && data.agentId.size() >= 1 && data.agentId.size() <= 32 && isValidId(data.agentId)
+        && data.agentName is string && data.agentName.size() >= 1 && data.agentName.size() <= 100
+        && data.lobId is string && data.lobId.size() >= 1 && data.lobId.size() <= 64 && isValidId(data.lobId)
+        && data.lobName is string && data.lobName.size() >= 1 && data.lobName.size() <= 64
+        && data.teamLeader is string && data.teamLeader.size() >= 1 && data.teamLeader.size() <= 100
+        && isValidOptionalId(data.teamLeaderUid)
+        && data.shift is string && data.shift in ['AM', 'Mid', 'Night']
+        && isValidDateStr(data.date)
+        && entryId == (data.agentId + '_' + data.date)
+        && data.code is string && data.code in ['REQ OFF', 'AL', 'SL', 'EL']
+        && data.reason is string && data.reason.size() <= 300
+        && data.status is string && data.status in ['Waiting', 'Promoted', 'Cancelled']
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -289,6 +340,14 @@ service cloud.firestore {
             && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'agentId', 'agentName', 'lobId', 'lobName', 'teamLeader', 'role', 'updatedAt'])
             && (
               incoming().role == existing().role
+              || (
+                incoming().agentId == ''
+                && incoming().agentName == ''
+                && incoming().lobId == ''
+                && incoming().lobName == ''
+                && incoming().teamLeader == ''
+                && incoming().role == 'agent'
+              )
               || (
                 incoming().agentId != ''
                 && exists(/databases/$(database)/documents/agents/$(incoming().agentId))
@@ -389,6 +448,11 @@ service cloud.firestore {
             && incoming().claimedUid == request.auth.uid
             && incoming().diff(existing()).affectedKeys().hasOnly(['claimedUid', 'updatedAt'])
           )
+          || (
+            existing().claimedUid == request.auth.uid
+            && incoming().claimedUid == ''
+            && incoming().diff(existing()).affectedKeys().hasOnly(['claimedUid', 'updatedAt'])
+          )
         );
 
       allow delete: if isAdmin() && isValidId(agentId);
@@ -483,6 +547,10 @@ service cloud.firestore {
       allow get: if isVerified() && isValidId(lockId) && (
         existing().ownerUid == request.auth.uid
         || existing().teamLeaderUid == request.auth.uid
+        || (
+          exists(/databases/$(database)/documents/requests/$(existing().requestId))
+          && get(/databases/$(database)/documents/requests/$(existing().requestId)).data.swapPartnerUid == request.auth.uid
+        )
         || isAdmin()
       );
       allow list: if false;
@@ -509,6 +577,12 @@ service cloud.firestore {
             && existsAfter(/databases/$(database)/documents/requests/$(existing().requestId))
             && getAfter(/databases/$(database)/documents/requests/$(existing().requestId)).data.status == 'Rejected'
           )
+          || (
+            exists(/databases/$(database)/documents/requests/$(existing().requestId))
+            && get(/databases/$(database)/documents/requests/$(existing().requestId)).data.swapPartnerUid == request.auth.uid
+            && existsAfter(/databases/$(database)/documents/requests/$(existing().requestId))
+            && getAfter(/databases/$(database)/documents/requests/$(existing().requestId)).data.status == 'Rejected'
+          )
         );
     }
 
@@ -517,12 +591,14 @@ service cloud.firestore {
       allow get: if isVerified() && isValidId(requestId) && (
         existing().ownerUid == request.auth.uid
         || existing().teamLeaderUid == request.auth.uid
+        || existing().swapPartnerUid == request.auth.uid
         || isAdmin()
       );
 
       allow list: if isVerified() && (
         resource.data.ownerUid == request.auth.uid
         || resource.data.teamLeaderUid == request.auth.uid
+        || resource.data.swapPartnerUid == request.auth.uid
         || isAdmin()
       );
 
@@ -575,13 +651,31 @@ service cloud.firestore {
         && (
           (
             isAdmin()
-            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'wfmNote', 'wfmReviewedBy', 'tlNote', 'tlReviewedBy', 'updatedAt'])
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'wfmNote', 'wfmReviewedBy', 'tlNote', 'tlReviewedBy', 'swapPartnerStatus', 'auditLog', 'updatedAt'])
           )
           || (
             existing().status == 'Pending'
             && existing().teamLeaderUid == request.auth.uid
             && incoming().status in ['TL Approved', 'Rejected']
-            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'tlNote', 'tlReviewedBy', 'updatedAt'])
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'tlNote', 'tlReviewedBy', 'auditLog', 'updatedAt'])
+          )
+          || (
+            existing().code == 'SWAP'
+            && existing().status == 'Pending'
+            && existing().swapPartnerUid == request.auth.uid
+            && existing().swapPartnerStatus == 'Pending'
+            && (
+              (
+                incoming().swapPartnerStatus == 'Accepted'
+                && incoming().status == 'Pending'
+                && incoming().diff(existing()).affectedKeys().hasOnly(['swapPartnerStatus', 'auditLog', 'updatedAt'])
+              )
+              || (
+                incoming().swapPartnerStatus == 'Declined'
+                && incoming().status == 'Rejected'
+                && incoming().diff(existing()).affectedKeys().hasOnly(['swapPartnerStatus', 'status', 'auditLog', 'updatedAt'])
+              )
+            )
           )
         );
 
@@ -590,6 +684,70 @@ service cloud.firestore {
         && (
           isAdmin()
           || (existing().ownerUid == request.auth.uid && existing().status == 'Pending')
+        );
+    }
+
+    // 9. Waitlist Queue for Full Dates ({agentId}_{YYYY-MM-DD})
+    match /waitlist/{entryId} {
+      allow get: if isVerified() && isValidId(entryId) && (
+        existing().ownerUid == request.auth.uid
+        || existing().teamLeaderUid == request.auth.uid
+        || isAdmin()
+      );
+
+      allow list: if isVerified() && (
+        resource.data.status == 'Waiting'
+        || resource.data.ownerUid == request.auth.uid
+        || resource.data.teamLeaderUid == request.auth.uid
+        || isAdmin()
+      );
+
+      allow create: if isVerified()
+        && isValidId(entryId)
+        && isValidWaitlistEntry(incoming(), entryId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/agents/$(incoming().agentId))
+        && exists(/databases/$(database)/documents/lobs/$(incoming().lobId))
+        && (
+          isAdmin()
+          || (
+            incoming().ownerUid == request.auth.uid
+            && incoming().status == 'Waiting'
+            && get(/databases/$(database)/documents/agents/$(incoming().agentId)).data.active == true
+            && get(/databases/$(database)/documents/agents/$(incoming().agentId)).data.claimedUid == request.auth.uid
+            && get(/databases/$(database)/documents/agents/$(incoming().agentId)).data.lobId == incoming().lobId
+          )
+        );
+
+      allow update: if isVerified()
+        && isValidId(entryId)
+        && isValidWaitlistEntry(incoming(), entryId)
+        && incoming().id == existing().id
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().agentId == existing().agentId
+        && incoming().lobId == existing().lobId
+        && incoming().date == existing().date
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (
+            isAdmin()
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+          )
+          || (
+            existing().ownerUid == request.auth.uid
+            && existing().status == 'Waiting'
+            && incoming().status == 'Cancelled'
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+          )
+        );
+
+      allow delete: if isVerified()
+        && isValidId(entryId)
+        && (
+          isAdmin()
+          || (existing().ownerUid == request.auth.uid && existing().status == 'Waiting')
         );
     }
   }

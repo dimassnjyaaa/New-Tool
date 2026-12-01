@@ -1,10 +1,13 @@
 import {
+  type AgentProfile,
   type BulkAgentRow,
   type DailyQuota,
   type FairnessMetrics,
+  type LeaveBalanceSummary,
   type LobConfig,
   type RequestCode,
   type ScheduleRequest,
+  type ShiftWindow,
   type UserRole,
   type WfmSettings,
   VALIDATION_LIMITS,
@@ -278,6 +281,60 @@ export function checkReqOffLimits(
   return null;
 }
 
+export function calculateLeaveBalance(
+  agent: AgentProfile,
+  allRequests: ScheduleRequest[],
+  referenceDateISO = getTodayISO()
+): LeaveBalanceSummary {
+  const currentYear = referenceDateISO.slice(0, 4);
+  const alAllowance = typeof agent.alBalance === 'number' ? agent.alBalance : 12;
+  const slAllowance = typeof agent.slBalance === 'number' ? agent.slBalance : 10;
+
+  let alUsed = 0;
+  let slUsed = 0;
+
+  for (const r of allRequests) {
+    if (r.agentId !== agent.agentId) continue;
+    if (r.status !== 'WFM Approved') continue;
+    if (!r.date.startsWith(currentYear)) continue;
+    if (r.code === 'AL') alUsed += 1;
+    if (r.code === 'SL') slUsed += 1;
+  }
+
+  return {
+    alAllowance,
+    alUsed,
+    alRemaining: Math.max(0, alAllowance - alUsed),
+    slAllowance,
+    slUsed,
+    slRemaining: Math.max(0, slAllowance - slUsed),
+  };
+}
+
+export function getShiftOffBreakdown(
+  date: string,
+  lobId: string,
+  allRequests: ScheduleRequest[],
+  excludeRequestId?: string
+): Record<ShiftWindow, number> {
+  const counts: Record<ShiftWindow, number> = { AM: 0, Mid: 0, Night: 0 };
+  for (const r of allRequests) {
+    if (excludeRequestId && r.id === excludeRequestId) continue;
+    if (r.date !== date || r.lobId !== lobId) continue;
+    if (r.status === 'Rejected' || r.code === 'SWAP') continue;
+    const s: ShiftWindow = r.shift === 'Mid' || r.shift === 'Night' ? r.shift : 'AM';
+    counts[s] += 1;
+  }
+  return counts;
+}
+
+export function normalizeShiftWindow(raw?: string): ShiftWindow {
+  const clean = (raw ?? '').trim().toLowerCase();
+  if (clean === 'mid' || clean === 'afternoon' || clean === 'pm') return 'Mid';
+  if (clean === 'night' || clean === 'gy' || clean === 'graveyard') return 'Night';
+  return 'AM';
+}
+
 // ============================================================================
 // DEFENSIVE INPUT VALIDATION & SANITIZATION
 // ============================================================================
@@ -372,6 +429,9 @@ export function parseBulkAgentsText(
     const rawLob = parts[2] ?? '';
     const rawTl = parts[3] ?? '';
     const rawRole = (parts[4] ?? 'agent').toLowerCase();
+    const rawShift = parts[5] ?? 'AM';
+    const rawAl = parts[6];
+    const rawSl = parts[7];
 
     const agentId = sanitizeAgentId(rawId);
     const agentName = sanitizeText(rawName, VALIDATION_LIMITS.NAME_MAX);
@@ -383,6 +443,16 @@ export function parseBulkAgentsText(
     let role: UserRole = 'agent';
     if (rawRole === 'tl' || rawRole === 'team leader') role = 'tl';
     else if (rawRole === 'admin' || rawRole === 'wfm') role = 'admin';
+
+    const shift = normalizeShiftWindow(rawShift);
+    const parsedAl = rawAl !== undefined && rawAl !== '' ? Number(rawAl) : 12;
+    const parsedSl = rawSl !== undefined && rawSl !== '' ? Number(rawSl) : 10;
+    const alBalance = Number.isFinite(parsedAl)
+      ? Math.max(0, Math.min(VALIDATION_LIMITS.LEAVE_BALANCE_MAX, Math.round(parsedAl)))
+      : 12;
+    const slBalance = Number.isFinite(parsedSl)
+      ? Math.max(0, Math.min(VALIDATION_LIMITS.LEAVE_BALANCE_MAX, Math.round(parsedSl)))
+      : 10;
 
     let error: string | undefined;
     if (!agentId || !VALIDATION_LIMITS.ID_PATTERN.test(agentId)) {
@@ -409,6 +479,9 @@ export function parseBulkAgentsText(
       lobId: matchedLob?.id ?? '',
       teamLeader,
       role,
+      shift,
+      alBalance,
+      slBalance,
       error,
     });
   });
@@ -535,8 +608,9 @@ export function generateEmailDigest(
         const swapPart =
           item.code === 'SWAP' && item.swapPartnerName ? ` [Swap: ${item.swapPartnerName}]` : '';
         const reasonPart = item.reason ? ` | ${item.reason}` : '';
+        const shiftPart = item.shift ? ` [${item.shift}]` : '';
         lines.push(
-          `    - ${item.agentId} | ${item.agentName} (TL: ${item.teamLeader}) — ${item.code} [${item.status}]${swapPart}${reasonPart}`
+          `    - ${item.agentId} | ${item.agentName}${shiftPart} (TL: ${item.teamLeader}) — ${item.code} [${item.status}]${swapPart}${reasonPart}`
         );
       }
     }
