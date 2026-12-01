@@ -1,0 +1,6 @@
+{
+  "name": "ShiftDesk",
+  "description": "Mobile-first BPO workforce management PWA for live-chat agent day-off, leave, and shift swap requests with dynamic LOB quota control.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

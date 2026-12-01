@@ -1,0 +1,596 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // =========================================================================
+    // PHASE 3: GLOBAL PRIMITIVES & IDENTITY HELPERS
+    // =========================================================================
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidOptionalId(id) {
+      return id is string && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]*$');
+    }
+
+    function isValidEmailDocId(email) {
+      return email is string && email.size() >= 5 && email.size() <= 200
+        && email.matches('^[a-z0-9._%+\\-]+@[a-z0-9.\\-]+\\.[a-z]{2,}$');
+    }
+
+    function isValidDateStr(d) {
+      return d is string && d.size() == 10 && d.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$');
+    }
+
+    // Server-side weekend verification (6 = Saturday, 7 = Sunday)
+    function isWeekendDateStr(d) {
+      return timestamp.date(int(d[0:4]), int(d[5:7]), int(d[8:10])).dayOfWeek() >= 6;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isBootstrapAdmin() {
+      return isVerified() && request.auth.token.email == 'tratisjancuk6@gmail.com';
+    }
+
+    function isAdmin() {
+      return isBootstrapAdmin() || (
+        isVerified() && (
+          exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+          || (
+            request.auth.token.email is string
+            && exists(/databases/$(database)/documents/adminEmails/$(request.auth.token.email.lower()))
+          )
+        )
+      );
+    }
+
+    // Compute daily LOB slot cap directly in rules from LobConfig
+    function computeLobCap(lob, isWeekend) {
+      return isWeekend
+        ? (lob.weekendSlotOverride >= 0
+            ? lob.weekendSlotOverride
+            : ((lob.activeHeadcount * lob.weekendQuotaPct / 100) < 1
+                ? (lob.weekendQuotaPct > 0 ? 1 : 0)
+                : int(lob.activeHeadcount * lob.weekendQuotaPct / 100)))
+        : (lob.weekdaySlotOverride >= 0
+            ? lob.weekdaySlotOverride
+            : ((lob.activeHeadcount * lob.weekdayQuotaPct / 100) < 1
+                ? (lob.weekdayQuotaPct > 0 ? 1 : 0)
+                : int(lob.activeHeadcount * lob.weekdayQuotaPct / 100)));
+    }
+
+    // =========================================================================
+    // VALIDATION BLUEPRINTS (PILLAR 2 - ANTI-UPDATE-GAP)
+    // =========================================================================
+
+    function isValidUserAccount(data, uid) {
+      return data.keys().hasAll([
+          'uid', 'email', 'displayName', 'agentId', 'agentName',
+          'lobId', 'lobName', 'teamLeader', 'role', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid', 'email', 'displayName', 'agentId', 'agentName',
+          'lobId', 'lobName', 'teamLeader', 'role', 'createdAt', 'updatedAt'
+        ])
+        && data.uid is string && data.uid == uid && isValidId(data.uid)
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 200
+        && data.displayName is string && data.displayName.size() <= 100
+        && data.agentId is string && data.agentId.size() <= 32 && data.agentId.matches('^[a-zA-Z0-9_\\-]*$')
+        && data.agentName is string && data.agentName.size() <= 100
+        && data.lobId is string && data.lobId.size() <= 64 && data.lobId.matches('^[a-zA-Z0-9_\\-]*$')
+        && data.lobName is string && data.lobName.size() <= 64
+        && data.teamLeader is string && data.teamLeader.size() <= 100
+        && data.role is string && data.role in ['agent', 'tl', 'admin']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAdminGrant(data, uid) {
+      return data.keys().hasAll(['uid', 'email', 'grantedBy', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'email', 'grantedBy', 'createdAt'])
+        && data.uid is string && data.uid == uid && isValidId(data.uid)
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 200
+        && data.grantedBy is string && data.grantedBy.size() >= 1 && data.grantedBy.size() <= 128
+        && data.createdAt is timestamp;
+    }
+
+    function isValidAdminEmailGrant(data, emailId) {
+      return data.keys().hasAll(['email', 'grantedBy', 'createdAt'])
+        && data.keys().hasOnly(['email', 'grantedBy', 'createdAt'])
+        && data.email is string && data.email == emailId && isValidEmailDocId(data.email)
+        && data.grantedBy is string && data.grantedBy.size() >= 1 && data.grantedBy.size() <= 128
+        && data.createdAt is timestamp;
+    }
+
+    function isValidLobConfig(data, lobId) {
+      return data.keys().hasAll([
+          'id', 'name', 'activeHeadcount', 'weekdayQuotaPct', 'weekendQuotaPct',
+          'weekdaySlotOverride', 'weekendSlotOverride', 'blackoutDates', 'active', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'name', 'activeHeadcount', 'weekdayQuotaPct', 'weekendQuotaPct',
+          'weekdaySlotOverride', 'weekendSlotOverride', 'blackoutDates', 'active', 'updatedAt'
+        ])
+        && data.id is string && data.id == lobId && data.id.size() <= 64 && isValidId(data.id)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 64
+        && data.activeHeadcount is int && data.activeHeadcount >= 1 && data.activeHeadcount <= 5000
+        && (data.weekdayQuotaPct is int || data.weekdayQuotaPct is float) && data.weekdayQuotaPct >= 0 && data.weekdayQuotaPct <= 100
+        && (data.weekendQuotaPct is int || data.weekendQuotaPct is float) && data.weekendQuotaPct >= 0 && data.weekendQuotaPct <= 100
+        && data.weekdaySlotOverride is int && data.weekdaySlotOverride >= -1 && data.weekdaySlotOverride <= 5000
+        && data.weekendSlotOverride is int && data.weekendSlotOverride >= -1 && data.weekendSlotOverride <= 5000
+        && data.blackoutDates is list && data.blackoutDates.size() <= 60
+        && (data.blackoutDates.size() == 0 || isValidDateStr(data.blackoutDates[0]))
+        && data.active is bool
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidWfmSettings(data) {
+      return data.keys().hasAll([
+          'cutoffDaysBeforeWeekStart', 'weekStartDay', 'maxReqOffPerWeek',
+          'maxReqOffPerMonth', 'weekendFairnessWindowDays', 'weekendFairnessThreshold',
+          'updatedAt', 'updatedBy'
+        ])
+        && data.keys().hasOnly([
+          'cutoffDaysBeforeWeekStart', 'weekStartDay', 'maxReqOffPerWeek',
+          'maxReqOffPerMonth', 'weekendFairnessWindowDays', 'weekendFairnessThreshold',
+          'updatedAt', 'updatedBy'
+        ])
+        && data.cutoffDaysBeforeWeekStart is int && data.cutoffDaysBeforeWeekStart >= 0 && data.cutoffDaysBeforeWeekStart <= 30
+        && data.weekStartDay is int && data.weekStartDay >= 0 && data.weekStartDay <= 6
+        && data.maxReqOffPerWeek is int && data.maxReqOffPerWeek >= 1 && data.maxReqOffPerWeek <= 7
+        && data.maxReqOffPerMonth is int && data.maxReqOffPerMonth >= 1 && data.maxReqOffPerMonth <= 31
+        && data.weekendFairnessWindowDays is int && data.weekendFairnessWindowDays >= 7 && data.weekendFairnessWindowDays <= 365
+        && data.weekendFairnessThreshold is int && data.weekendFairnessThreshold >= 1 && data.weekendFairnessThreshold <= 20
+        && data.updatedAt is timestamp
+        && data.updatedBy is string && data.updatedBy.size() >= 1 && data.updatedBy.size() <= 128;
+    }
+
+    function isValidAgentProfile(data, agentId) {
+      return data.keys().hasAll([
+          'agentId', 'agentName', 'lobId', 'lobName', 'teamLeader',
+          'teamLeaderUid', 'role', 'claimedUid', 'active', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'agentId', 'agentName', 'lobId', 'lobName', 'teamLeader',
+          'teamLeaderUid', 'role', 'claimedUid', 'active', 'updatedAt'
+        ])
+        && data.agentId is string && data.agentId == agentId && data.agentId.size() <= 32 && isValidId(data.agentId)
+        && data.agentName is string && data.agentName.size() >= 1 && data.agentName.size() <= 100
+        && data.lobId is string && data.lobId.size() >= 1 && data.lobId.size() <= 64 && isValidId(data.lobId)
+        && data.lobName is string && data.lobName.size() >= 1 && data.lobName.size() <= 64
+        && data.teamLeader is string && data.teamLeader.size() >= 1 && data.teamLeader.size() <= 100
+        && isValidOptionalId(data.teamLeaderUid)
+        && data.role is string && data.role in ['agent', 'tl', 'admin']
+        && isValidOptionalId(data.claimedUid)
+        && data.active is bool
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidDailyQuota(data, quotaKey) {
+      return data.keys().hasAll(['lobId', 'date', 'isWeekend', 'usedSlots', 'maxSlots', 'lastRequestId', 'updatedAt'])
+        && data.keys().hasOnly(['lobId', 'date', 'isWeekend', 'usedSlots', 'maxSlots', 'lastRequestId', 'updatedAt'])
+        && data.lobId is string && data.lobId.size() >= 1 && data.lobId.size() <= 64 && isValidId(data.lobId)
+        && isValidDateStr(data.date)
+        && quotaKey == (data.lobId + '_' + data.date)
+        && data.isWeekend is bool
+        && data.isWeekend == isWeekendDateStr(data.date)
+        && data.usedSlots is int && data.usedSlots >= 0 && data.usedSlots <= 5000
+        && data.maxSlots is int && data.maxSlots >= 0 && data.maxSlots <= 5000
+        && data.usedSlots <= data.maxSlots
+        && isValidOptionalId(data.lastRequestId)
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidDateLock(data, lockId) {
+      return data.keys().hasAll(['agentId', 'ownerUid', 'date', 'requestId', 'teamLeaderUid', 'createdAt'])
+        && data.keys().hasOnly(['agentId', 'ownerUid', 'date', 'requestId', 'teamLeaderUid', 'createdAt'])
+        && data.agentId is string && data.agentId.size() >= 1 && data.agentId.size() <= 32 && isValidId(data.agentId)
+        && data.ownerUid is string && isValidId(data.ownerUid)
+        && isValidDateStr(data.date)
+        && lockId == (data.agentId + '_' + data.date)
+        && data.requestId is string && isValidId(data.requestId)
+        && isValidOptionalId(data.teamLeaderUid)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidScheduleRequest(data, requestId) {
+      return data.keys().hasAll([
+          'id', 'ownerUid', 'agentId', 'agentName', 'lobId', 'lobName',
+          'teamLeader', 'teamLeaderUid', 'date', 'isWeekend', 'code',
+          'swapPartnerName', 'reason', 'status', 'tlNote', 'wfmNote',
+          'tlReviewedBy', 'wfmReviewedBy', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ownerUid', 'agentId', 'agentName', 'lobId', 'lobName',
+          'teamLeader', 'teamLeaderUid', 'date', 'isWeekend', 'code',
+          'swapPartnerName', 'reason', 'status', 'tlNote', 'wfmNote',
+          'tlReviewedBy', 'wfmReviewedBy', 'createdAt', 'updatedAt'
+        ])
+        && data.id is string && data.id == requestId && isValidId(data.id)
+        && data.ownerUid is string && isValidId(data.ownerUid)
+        && data.agentId is string && data.agentId.size() >= 1 && data.agentId.size() <= 32 && isValidId(data.agentId)
+        && data.agentName is string && data.agentName.size() >= 1 && data.agentName.size() <= 100
+        && data.lobId is string && data.lobId.size() >= 1 && data.lobId.size() <= 64 && isValidId(data.lobId)
+        && data.lobName is string && data.lobName.size() >= 1 && data.lobName.size() <= 64
+        && data.teamLeader is string && data.teamLeader.size() >= 1 && data.teamLeader.size() <= 100
+        && isValidOptionalId(data.teamLeaderUid)
+        && isValidDateStr(data.date)
+        && data.isWeekend is bool
+        && data.isWeekend == isWeekendDateStr(data.date)
+        && data.code is string && data.code in ['REQ OFF', 'AL', 'SL', 'EL', 'SWAP']
+        && data.swapPartnerName is string && data.swapPartnerName.size() <= 100
+        && (data.code != 'SWAP' || data.swapPartnerName.size() >= 1)
+        && data.reason is string && data.reason.size() <= 300
+        && data.status is string && data.status in ['Pending', 'TL Approved', 'WFM Approved', 'Rejected']
+        && data.tlNote is string && data.tlNote.size() <= 300
+        && data.wfmNote is string && data.wfmNote.size() <= 300
+        && data.tlReviewedBy is string && data.tlReviewedBy.size() <= 100
+        && data.wfmReviewedBy is string && data.wfmReviewedBy.size() <= 100
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // =========================================================================
+    // COLLECTION RULES
+    // =========================================================================
+
+    // 1. Private User Accounts (PII Isolated)
+    match /users/{uid} {
+      allow get: if isVerified() && isValidId(uid) && (request.auth.uid == uid || isAdmin());
+      allow list: if isVerified() && (resource.data.uid == request.auth.uid || isAdmin());
+
+      allow create: if isVerified()
+        && isValidId(uid)
+        && isValidUserAccount(incoming(), uid)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || (
+            request.auth.uid == uid
+            && incoming().email == request.auth.token.email
+            && incoming().role == 'agent'
+          )
+        );
+
+      allow update: if isVerified()
+        && isValidId(uid)
+        && isValidUserAccount(incoming(), uid)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || (
+            request.auth.uid == uid
+            && incoming().email == existing().email
+            && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'agentId', 'agentName', 'lobId', 'lobName', 'teamLeader', 'role', 'updatedAt'])
+            && (
+              incoming().role == existing().role
+              || (
+                incoming().agentId != ''
+                && exists(/databases/$(database)/documents/agents/$(incoming().agentId))
+                && get(/databases/$(database)/documents/agents/$(incoming().agentId)).data.role == incoming().role
+                && incoming().role != 'admin'
+                && (
+                  get(/databases/$(database)/documents/agents/$(incoming().agentId)).data.claimedUid == ''
+                  || get(/databases/$(database)/documents/agents/$(incoming().agentId)).data.claimedUid == request.auth.uid
+                )
+              )
+            )
+          )
+        );
+
+      allow delete: if isAdmin() && isValidId(uid);
+    }
+
+    // 2. Trusted WFM Admin Grants (by UID)
+    match /admins/{uid} {
+      allow get: if isVerified() && isValidId(uid) && (request.auth.uid == uid || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isAdmin()
+        && isValidId(uid)
+        && isValidAdminGrant(incoming(), uid)
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isAdmin() && isValidId(uid);
+    }
+
+    // 2b. Pre-Authorized WFM Admin Emails (allows delegating WFM Admin to other Google accounts)
+    match /adminEmails/{emailId} {
+      allow get: if isVerified() && isValidEmailDocId(emailId) && (
+        request.auth.token.email.lower() == emailId || isAdmin()
+      );
+      allow list: if isAdmin();
+      allow create: if isAdmin()
+        && isValidEmailDocId(emailId)
+        && isValidAdminEmailGrant(incoming(), emailId)
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isAdmin() && isValidEmailDocId(emailId);
+    }
+
+    // 3. Lines of Business & Dynamic Quota Engine Config
+    match /lobs/{lobId} {
+      allow get: if isVerified() && isValidId(lobId);
+      allow list: if isVerified() && (resource.data.active == true || isAdmin());
+      allow create: if isAdmin()
+        && isValidId(lobId)
+        && isValidLobConfig(incoming(), lobId)
+        && incoming().updatedAt == request.time;
+      allow update: if isAdmin()
+        && isValidId(lobId)
+        && isValidLobConfig(incoming(), lobId)
+        && incoming().id == existing().id
+        && incoming().updatedAt == request.time;
+      allow delete: if isAdmin() && isValidId(lobId);
+    }
+
+    // 4. Global WFM Settings (Cutoff & Fairness Rules)
+    match /settings/{settingId} {
+      allow get: if isVerified() && isValidId(settingId) && settingId == 'wfmConfig';
+      allow list: if false;
+      allow create: if isAdmin()
+        && isValidId(settingId)
+        && settingId == 'wfmConfig'
+        && isValidWfmSettings(incoming())
+        && incoming().updatedAt == request.time;
+      allow update: if isAdmin()
+        && isValidId(settingId)
+        && settingId == 'wfmConfig'
+        && isValidWfmSettings(incoming())
+        && incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    // 5. Active Agent Directory (No Private PII)
+    match /agents/{agentId} {
+      allow get: if isVerified() && isValidId(agentId);
+      allow list: if isVerified() && (resource.data.active == true || isAdmin());
+
+      allow create: if isAdmin()
+        && isValidId(agentId)
+        && isValidAgentProfile(incoming(), agentId)
+        && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/lobs/$(incoming().lobId));
+
+      allow update: if isVerified()
+        && isValidId(agentId)
+        && isValidAgentProfile(incoming(), agentId)
+        && incoming().agentId == existing().agentId
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || (
+            existing().active == true
+            && (existing().claimedUid == '' || existing().claimedUid == request.auth.uid)
+            && incoming().claimedUid == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly(['claimedUid', 'updatedAt'])
+          )
+        );
+
+      allow delete: if isAdmin() && isValidId(agentId);
+    }
+
+    // 6. Atomic Daily Quota Counters ({lobId}_{YYYY-MM-DD})
+    match /dailyQuotas/{quotaKey} {
+      allow get: if isVerified() && isValidId(quotaKey);
+      allow list: if isVerified() && (isAdmin() || resource.data.usedSlots >= 0);
+
+      allow create: if isVerified()
+        && isValidId(quotaKey)
+        && isValidDailyQuota(incoming(), quotaKey)
+        && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/lobs/$(incoming().lobId))
+        && (
+          isAdmin()
+          || (
+            incoming().usedSlots == 1
+            && isValidId(incoming().lastRequestId)
+            && !exists(/databases/$(database)/documents/requests/$(incoming().lastRequestId))
+            && existsAfter(/databases/$(database)/documents/requests/$(incoming().lastRequestId))
+            && getAfter(/databases/$(database)/documents/requests/$(incoming().lastRequestId)).data.ownerUid == request.auth.uid
+            && getAfter(/databases/$(database)/documents/requests/$(incoming().lastRequestId)).data.lobId == incoming().lobId
+            && getAfter(/databases/$(database)/documents/requests/$(incoming().lastRequestId)).data.date == incoming().date
+            && getAfter(/databases/$(database)/documents/requests/$(incoming().lastRequestId)).data.code != 'SWAP'
+            && !(incoming().date in get(/databases/$(database)/documents/lobs/$(incoming().lobId)).data.blackoutDates)
+            && incoming().maxSlots <= computeLobCap(
+                 get(/databases/$(database)/documents/lobs/$(incoming().lobId)).data,
+                 incoming().isWeekend
+               )
+            && incoming().usedSlots <= incoming().maxSlots
+          )
+        );
+
+      allow update: if isVerified()
+        && isValidId(quotaKey)
+        && isValidDailyQuota(incoming(), quotaKey)
+        && incoming().lobId == existing().lobId
+        && incoming().date == existing().date
+        && incoming().isWeekend == existing().isWeekend
+        && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/lobs/$(incoming().lobId))
+        && (
+          isAdmin()
+          || (
+            incoming().usedSlots == existing().usedSlots + 1
+            && isValidId(incoming().lastRequestId)
+            && !exists(/databases/$(database)/documents/requests/$(incoming().lastRequestId))
+            && existsAfter(/databases/$(database)/documents/requests/$(incoming().lastRequestId))
+            && getAfter(/databases/$(database)/documents/requests/$(incoming().lastRequestId)).data.ownerUid == request.auth.uid
+            && getAfter(/databases/$(database)/documents/requests/$(incoming().lastRequestId)).data.lobId == incoming().lobId
+            && getAfter(/databases/$(database)/documents/requests/$(incoming().lastRequestId)).data.date == incoming().date
+            && getAfter(/databases/$(database)/documents/requests/$(incoming().lastRequestId)).data.code != 'SWAP'
+            && !(incoming().date in get(/databases/$(database)/documents/lobs/$(incoming().lobId)).data.blackoutDates)
+            && incoming().maxSlots <= computeLobCap(
+                 get(/databases/$(database)/documents/lobs/$(incoming().lobId)).data,
+                 incoming().isWeekend
+               )
+            && incoming().usedSlots <= incoming().maxSlots
+            && incoming().diff(existing()).affectedKeys().hasOnly(['usedSlots', 'maxSlots', 'lastRequestId', 'updatedAt'])
+          )
+          || (
+            incoming().usedSlots == existing().usedSlots - 1
+            && incoming().usedSlots >= 0
+            && incoming().maxSlots == existing().maxSlots
+            && isValidId(incoming().lastRequestId)
+            && exists(/databases/$(database)/documents/requests/$(incoming().lastRequestId))
+            && get(/databases/$(database)/documents/requests/$(incoming().lastRequestId)).data.lobId == existing().lobId
+            && get(/databases/$(database)/documents/requests/$(incoming().lastRequestId)).data.date == existing().date
+            && get(/databases/$(database)/documents/requests/$(incoming().lastRequestId)).data.status == 'Pending'
+            && (
+              (
+                get(/databases/$(database)/documents/requests/$(incoming().lastRequestId)).data.ownerUid == request.auth.uid
+                && !existsAfter(/databases/$(database)/documents/requests/$(incoming().lastRequestId))
+              )
+              || (
+                get(/databases/$(database)/documents/requests/$(incoming().lastRequestId)).data.teamLeaderUid == request.auth.uid
+                && existsAfter(/databases/$(database)/documents/requests/$(incoming().lastRequestId))
+                && getAfter(/databases/$(database)/documents/requests/$(incoming().lastRequestId)).data.status == 'Rejected'
+              )
+            )
+            && incoming().diff(existing()).affectedKeys().hasOnly(['usedSlots', 'lastRequestId', 'updatedAt'])
+          )
+        );
+
+      allow delete: if isAdmin() && isValidId(quotaKey);
+    }
+
+    // 7. Atomic Duplicate-Date Uniqueness Locks ({agentId}_{YYYY-MM-DD})
+    match /dateLocks/{lockId} {
+      allow get: if isVerified() && isValidId(lockId) && (
+        existing().ownerUid == request.auth.uid
+        || existing().teamLeaderUid == request.auth.uid
+        || isAdmin()
+      );
+      allow list: if false;
+
+      allow create: if isVerified()
+        && isValidId(lockId)
+        && isValidDateLock(incoming(), lockId)
+        && incoming().createdAt == request.time
+        && (incoming().ownerUid == request.auth.uid || isAdmin())
+        && existsAfter(/databases/$(database)/documents/requests/$(incoming().requestId));
+
+      allow update: if false;
+
+      allow delete: if isVerified()
+        && isValidId(lockId)
+        && (
+          isAdmin()
+          || (
+            existing().ownerUid == request.auth.uid
+            && !existsAfter(/databases/$(database)/documents/requests/$(existing().requestId))
+          )
+          || (
+            existing().teamLeaderUid == request.auth.uid
+            && existsAfter(/databases/$(database)/documents/requests/$(existing().requestId))
+            && getAfter(/databases/$(database)/documents/requests/$(existing().requestId)).data.status == 'Rejected'
+          )
+        );
+    }
+
+    // 8. Schedule Requests (Day-Off, Leave, Shift Swap)
+    match /requests/{requestId} {
+      allow get: if isVerified() && isValidId(requestId) && (
+        existing().ownerUid == request.auth.uid
+        || existing().teamLeaderUid == request.auth.uid
+        || isAdmin()
+      );
+
+      allow list: if isVerified() && (
+        resource.data.ownerUid == request.auth.uid
+        || resource.data.teamLeaderUid == request.auth.uid
+        || isAdmin()
+      );
+
+      allow create: if isVerified()
+        && isValidId(requestId)
+        && isValidScheduleRequest(incoming(), requestId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/agents/$(incoming().agentId))
+        && exists(/databases/$(database)/documents/lobs/$(incoming().lobId))
+        && existsAfter(/databases/$(database)/documents/dateLocks/$(incoming().agentId + '_' + incoming().date))
+        && getAfter(/databases/$(database)/documents/dateLocks/$(incoming().agentId + '_' + incoming().date)).data.requestId == requestId
+        && (
+          isAdmin()
+          || (
+            incoming().ownerUid == request.auth.uid
+            && get(/databases/$(database)/documents/agents/$(incoming().agentId)).data.active == true
+            && get(/databases/$(database)/documents/agents/$(incoming().agentId)).data.claimedUid == request.auth.uid
+            && get(/databases/$(database)/documents/agents/$(incoming().agentId)).data.lobId == incoming().lobId
+            && get(/databases/$(database)/documents/agents/$(incoming().agentId)).data.teamLeader == incoming().teamLeader
+            && get(/databases/$(database)/documents/agents/$(incoming().agentId)).data.teamLeaderUid == incoming().teamLeaderUid
+            && incoming().status == 'Pending'
+            && incoming().tlNote == ''
+            && incoming().wfmNote == ''
+            && incoming().tlReviewedBy == ''
+            && incoming().wfmReviewedBy == ''
+            && !(incoming().date in get(/databases/$(database)/documents/lobs/$(incoming().lobId)).data.blackoutDates)
+            && (
+              incoming().code == 'SWAP'
+              || (
+                existsAfter(/databases/$(database)/documents/dailyQuotas/$(incoming().lobId + '_' + incoming().date))
+                && getAfter(/databases/$(database)/documents/dailyQuotas/$(incoming().lobId + '_' + incoming().date)).data.usedSlots
+                   <= getAfter(/databases/$(database)/documents/dailyQuotas/$(incoming().lobId + '_' + incoming().date)).data.maxSlots
+              )
+            )
+          )
+        );
+
+      allow update: if isVerified()
+        && isValidId(requestId)
+        && isValidScheduleRequest(incoming(), requestId)
+        && incoming().id == existing().id
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().agentId == existing().agentId
+        && incoming().lobId == existing().lobId
+        && incoming().date == existing().date
+        && incoming().code == existing().code
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (
+            isAdmin()
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'wfmNote', 'wfmReviewedBy', 'tlNote', 'tlReviewedBy', 'updatedAt'])
+          )
+          || (
+            existing().status == 'Pending'
+            && existing().teamLeaderUid == request.auth.uid
+            && incoming().status in ['TL Approved', 'Rejected']
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'tlNote', 'tlReviewedBy', 'updatedAt'])
+          )
+        );
+
+      allow delete: if isVerified()
+        && isValidId(requestId)
+        && (
+          isAdmin()
+          || (existing().ownerUid == request.auth.uid && existing().status == 'Pending')
+        );
+    }
+  }
+}
